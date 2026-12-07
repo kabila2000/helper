@@ -1,0 +1,17 @@
+{
+  "name": "helper",
+  "version": "1.0.0",
+  "description": "A problem-solving workbench for everyday life and code.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "keywords": [
+    "problem-solving",
+    "decision-making",
+    "debugging",
+    "productivity"
+  ],
+  "license": "MIT"
+}

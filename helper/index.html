@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Helper — solve one problem at a time</title>
+  <meta name="description" content="Helper is a problem-solving workbench: guided frameworks for everyday life problems, a weighted decision lab, and a debugging desk for code." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A7%B8%3C/text%3E%3C/svg%3E" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <meta name="theme-color" content="#0d1117" />
+  <link rel="stylesheet" href="/src/styles.css" />
+  <script>
+    // Apply the saved theme before first paint to avoid a flash of the wrong theme.
+    try {
+      if (localStorage.getItem('helper.theme') === 'light') {
+        document.documentElement.setAttribute('data-theme', 'light');
+        document.querySelector('meta[name="theme-color"]').setAttribute('content', '#f6f8fa');
+      }
+    } catch (e) { /* storage unavailable — stay on the default dark theme */ }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="Helper home">
+      <span class="brand-mark" aria-hidden="true">🧩</span>
+      <span class="brand-name">Helper</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#/" data-nav="home">Home</a>
+      <a href="#/library" data-nav="library">Library</a>
+      <a href="#/knowledge" data-nav="knowledge">Knowledge</a>
+    </nav>
+    <button class="btn btn-ghost btn-sm theme-toggle" type="button" aria-label="Toggle light and dark theme" title="Toggle light / dark theme">🌙</button>
+    <a class="btn btn-primary btn-sm new-problem-btn" href="#/new">+ New problem</a>
+  </header>
+
+  <main id="app" tabindex="-1"></main>
+
+  <footer class="footer">
+    <p>Helper keeps everything in your browser — nothing is uploaded. <span class="muted">Built for one problem at a time.
+      2026 &copy; <a href="https://helper.com">Helper</a>
+    </span></p>
+  </footer>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
