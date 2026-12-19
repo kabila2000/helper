@@ -192,6 +192,91 @@ export function matchSlash(value) {
   return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(needle));
 }
 
+// --- Answer style ---------------------------------------------------------
+
+/**
+ * Answer-style options. The suffix is appended to the system prompt; 'balanced'
+ * is the shipped default and adds nothing (keeps existing behaviour).
+ */
+export const ANSWER_STYLES = [
+  { id: 'balanced', emoji: '⚖', label: 'Balanced', suffix: '' },
+  {
+    id: 'concise',
+    emoji: '✨',
+    label: 'Concise',
+    suffix:
+      '\n\nStyle: be concise — lead with the answer, then at most three supporting points. No preamble, no recap.',
+  },
+  {
+    id: 'teacher',
+    emoji: '🎓',
+    label: 'Teacher',
+    suffix:
+      '\n\nStyle: teach — explain the why behind each step with a simple analogy or example, then give the steps. Check understanding with one short question at the end.',
+  },
+];
+
+/** The system-prompt suffix for a style id (unknown ids behave like balanced). */
+export function styleSuffix(style) {
+  return ANSWER_STYLES.find((s) => s.id === style)?.suffix ?? '';
+}
+
+/** Cycles balanced → concise → teacher → balanced. */
+export function nextStyle(style) {
+  const i = ANSWER_STYLES.findIndex((s) => s.id === style);
+  return ANSWER_STYLES[(i + 1) % ANSWER_STYLES.length].id;
+}
+
+/** Style metadata for the cycle button (falls back to the default). */
+export function styleInfo(style) {
+  return ANSWER_STYLES.find((s) => s.id === style) || ANSWER_STYLES[0];
+}
+
+// --- Per-question context chips -------------------------------------------
+
+/**
+ * Describes what was attached to a question as short chip labels, e.g.
+ * ['🐞 Wifi keeps dropping', '💡 3 insights', '📚 2 KB matches', '🧠 deep'].
+ * Empty/absent fields simply produce no chip.
+ *
+ * @param {{where?: string, problem?: string, insights?: number, matches?: number, deep?: boolean, style?: string}} [ctx]
+ * @returns {string[]}
+ */
+export function contextChips(ctx = {}) {
+  const chips = [];
+  if (ctx.problem) chips.push(`🐞 ${ctx.problem}`);
+  else if (ctx.where) chips.push(`📍 ${ctx.where}`);
+  if (ctx.insights > 0) chips.push(`💡 ${ctx.insights} insight${ctx.insights === 1 ? '' : 's'}`);
+  if (ctx.matches > 0) chips.push(`📚 ${ctx.matches} KB match${ctx.matches === 1 ? '' : 'es'}`);
+  if (ctx.deep) chips.push('🧠 deep');
+  if (ctx.style && ctx.style !== 'balanced') {
+    const s = ANSWER_STYLES.find((x) => x.id === ctx.style);
+    if (s) chips.push(`${s.emoji} ${s.label}`);
+  }
+  return chips;
+}
+
+// --- Prompt library -------------------------------------------------------
+
+/**
+ * Saves a prompt into the library: newest first, exact duplicates are moved
+ * to the top instead of repeated, capped at `max` entries.
+ * @param {{id: string, text: string, ts: number}[]} list
+ * @param {string} text
+ * @param {number} [max]
+ */
+export function addPrompt(list, text, max = 50) {
+  const t = String(text || '').trim();
+  if (!t) return list;
+  const rest = list.filter((p) => p.text !== t);
+  return [{ id: `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, text: t, ts: Date.now() }, ...rest].slice(0, max);
+}
+
+/** Removes a prompt by id (unknown ids leave the list untouched). */
+export function removePrompt(list, id) {
+  return list.filter((p) => p.id !== id);
+}
+
 /**
  * Follow-up chips shown after a finished reply. Reacts to what the reply
  * actually contains (steps, questions, code) layered on top of the category.

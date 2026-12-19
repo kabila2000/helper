@@ -1110,6 +1110,7 @@ fieldset.field { border: 0; padding: 0; margin: 0; }
 .ai-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.5rem;
   padding: 0.7rem 0.8rem;
   border-bottom: 1px solid var(--border);
@@ -1447,10 +1448,92 @@ fieldset.field { border: 0; padding: 0; margin: 0; }
 
 .ai-newwords:hover { background: var(--accent); color: var(--accent-ink); }
 
+/* "↓ Latest" — the idle counterpart of the streaming pill: always offered
+   while the reader is scrolled up, no matter whether the model is writing. */
+.ai-jump {
+  position: absolute;
+  right: 0.7rem;
+  bottom: 0.7rem;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.3rem 0.75rem;
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  z-index: 5;
+  animation: toast-in 0.2s ease;
+}
+
+.ai-jump:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+
+/* Context meter in the header — grows with the conversation, click to inspect. */
+.ai-tok {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-tok:hover { border-color: var(--accent); color: var(--accent); }
+.ai-tok[data-level='warn'] { color: var(--amber); border-color: var(--amber); }
+.ai-tok[data-level='hot'] { color: var(--red); border-color: var(--red); animation: tok-pulse 1.4s ease-in-out infinite; }
+
+@keyframes tok-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+/* Shortcut overlay rows (the overlay itself reuses .ai-inspect styling). */
+.ai-help-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.9rem;
+  padding: 0.45rem 0.2rem;
+  border-bottom: 1px dashed var(--border);
+  font-size: 0.85rem;
+}
+
+.ai-help-row:last-child { border-bottom: none; }
+
+.ai-help-keys {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  padding: 0.15rem 0.5rem;
+  color: var(--accent);
+  white-space: nowrap;
+  min-width: 7.4rem;
+  text-align: center;
+}
+
+.ai-help-what { color: var(--muted); }
+
 .ai-empty { color: var(--faint); font-size: 0.85rem; margin: 0.4rem 0.2rem; }
 
-.ai-msg { display: flex; }
-.ai-msg-user { justify-content: flex-end; }
+/* Column so the body, footer and timestamp stack instead of sitting side by
+   side (the old row layout squeezed the footer into the leftover width). */
+.ai-msg { display: flex; flex-direction: column; align-items: flex-start; }
+.ai-msg-user { align-items: flex-end; }
+
+/* Send time, quietly under each message (inside .ai-msg-meta). */
+.ai-msg-time {
+  font-size: 0.65rem;
+  font-family: var(--mono);
+  color: var(--faint);
+}
 
 .ai-msg-body {
   max-width: 88%;
@@ -1541,40 +1624,181 @@ fieldset.field { border: 0; padding: 0; margin: 0; }
   min-width: 2.4rem;
 }
 
-/* Visible pipeline: shows the real stages of the request while waiting. */
-.ai-pipeline {
+/* --- Answer style cycle (composer) ---------------------------------------- */
+.ai-style {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.4rem 0.5rem;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  flex-shrink: 0;
+}
+
+.ai-style:hover { opacity: 1; }
+
+.ai-style-on {
+  opacity: 1;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(110, 168, 254, 0.18);
+}
+
+/* --- Per-question context chips ------------------------------------------- */
+.ai-ctxchips {
   display: flex;
-  flex-direction: column;
-  gap: 0.2rem;
-  margin-top: 0.45rem;
-  padding-left: 0.15rem;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.3rem;
+  max-width: 88%;
 }
 
-.ai-pipe-row {
-  font-size: 0.74rem;
+.ai-ctxchip {
+  font-size: 0.68rem;
+  color: var(--muted);
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.12rem 0.5rem;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- Message meta row (time + save-star) ---------------------------------- */
+.ai-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.15rem;
+  padding: 0 0.3rem;
+}
+
+.ai-star {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.7rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.ai-msg:hover .ai-star,
+.ai-msg:focus-within .ai-star { opacity: 0.7; }
+.ai-star:hover { opacity: 1; transform: scale(1.15); }
+
+/* --- Find in chat ---------------------------------------------------------- */
+.ai-find {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.ai-find[hidden] { display: none; }
+
+.ai-find-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  padding: 0.3rem 0.55rem;
+}
+
+.ai-find-input:focus { outline: none; border-color: var(--accent); }
+
+.ai-find-count {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  min-width: 3.4rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-find-nav {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1;
+  padding: 0.28rem 0.45rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ai-find-nav:hover { color: var(--accent); border-color: var(--accent); }
+.ai-find-nav:disabled { opacity: 0.35; cursor: default; }
+
+.ai-find-mark {
+  background: rgba(210, 153, 34, 0.35);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 0.05em;
+}
+
+.ai-find-mark.is-current {
+  background: var(--accent);
+  color: var(--accent-ink);
+  outline: 1px solid var(--accent);
+}
+
+/* --- Prompt library overlay ------------------------------------------------ */
+.ai-lib-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.2rem;
+  border-bottom: 1px dashed var(--border);
+}
+
+.ai-lib-row:last-child { border-bottom: none; }
+
+.ai-lib-text {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-lib-text:hover { color: var(--accent); }
+
+.ai-lib-del {
+  background: none;
+  border: none;
   color: var(--faint);
-  padding-left: 1rem;
-  position: relative;
-  transition: color 0.2s ease;
+  font-size: 0.85rem;
+  cursor: pointer;
+  padding: 0.1rem 0.3rem;
+  flex-shrink: 0;
 }
 
-.ai-pipe-row::before {
-  content: '○';
-  position: absolute;
-  left: 0;
-  color: var(--faint);
-}
+.ai-lib-del:hover { color: var(--red); }
 
-.ai-pipe-row.is-active { color: var(--accent); }
-.ai-pipe-row.is-active::before { content: '◉'; color: var(--accent); animation: ai-pipe-pulse 1.1s ease-in-out infinite; }
+.ai-lib-empty { color: var(--faint); font-size: 0.85rem; margin: 0.4rem 0.2rem; }
 
-.ai-pipe-row.is-done { color: var(--green); }
-.ai-pipe-row.is-done::before { content: '✓'; color: var(--green); }
-
-@keyframes ai-pipe-pulse {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 1; }
-}
+.ai-lib-actions { margin-top: 0.8rem; display: flex; gap: 0.5rem; }
 
 /* Copy / Regenerate / stats row under a finished reply. */
 .ai-msg-foot {

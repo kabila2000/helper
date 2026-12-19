@@ -128,6 +128,45 @@ export function saveTemperature(value) {
   return n;
 }
 
+// --- Token estimation -----------------------------------------------------
+// Rough, provider-agnostic estimates (~4 chars per token). They power the
+// context meter; exact counts differ per tokenizer but this is plenty for a
+// "how full is my context?" gauge.
+
+/** Approximate token count for a piece of text. */
+export function estimateTokens(text) {
+  return Math.max(0, Math.ceil(String(text ?? '').length / 4));
+}
+
+/** Approximate tokens across a chat history ({content} objects). */
+export function historyTokens(history = []) {
+  return history.reduce((n, m) => n + estimateTokens(m?.content), 0);
+}
+
+/** Working budget the meter measures against (fits every model we ship). */
+export const CONTEXT_BUDGET = 4096;
+
+/**
+ * Total context in use: system prompt + conversation + a little framing slack.
+ * @param {Array<{content: string}>} history
+ * @param {string} [system] the system prompt sent with the next message
+ */
+export function contextTokens(history = [], system = '') {
+  return estimateTokens(system) + historyTokens(history) + 32;
+}
+
+/**
+ * Level for the meter: 'ok' | 'warn' (≥75%) | 'hot' (≥90% of the budget).
+ * @param {number} tokens
+ * @param {number} [budget]
+ */
+export function tokenLevel(tokens, budget = CONTEXT_BUDGET) {
+  const ratio = budget > 0 ? tokens / budget : 0;
+  if (ratio >= 0.9) return 'hot';
+  if (ratio >= 0.75) return 'warn';
+  return 'ok';
+}
+
 // --- Provider resolution ---------------------------------------------------
 
 /** Asks the local server which Ollama models exist (works only under npm start). */
@@ -257,10 +296,9 @@ function abortError() {
   return new DOMException('Aborted', 'AbortError');
 }
 
-async function streamOllama({ messages, model, temperature, onToken, onPhase, signal }) {
+async function streamOllama({ messages, model, temperature, onToken, signal }) {
   let res;
   try {
-    onPhase?.('connecting');
     res = await fetch('/api/ai', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -276,8 +314,6 @@ async function streamOllama({ messages, model, temperature, onToken, onPhase, si
     const data = await res.json().catch(() => ({}));
     throw new Error(data.message || `AI request failed (${res.status}).`);
   }
-  // Server answered: the model may still be loading, but the pipe is open.
-  onPhase?.('thinking');
 
   let full = '';
   await readLines(res, (line) => {
@@ -298,13 +334,12 @@ async function streamOllama({ messages, model, temperature, onToken, onPhase, si
   return full;
 }
 
-async function streamGroq({ messages, model, temperature, onToken, onPhase, signal }) {
+async function streamGroq({ messages, model, temperature, onToken, signal }) {
   const key = loadGroqKey();
   if (!key) throw new Error('No Groq API key yet — open ⚙ settings and paste a free one (console.groq.com/keys).');
 
   let res;
   try {
-    onPhase?.('connecting');
     res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
@@ -322,7 +357,6 @@ async function streamGroq({ messages, model, temperature, onToken, onPhase, sign
     if (res.status === 429) throw new Error('Groq rate limit reached (429) — wait a few seconds and retry.');
     throw new Error(data.error?.message || `Groq request failed (${res.status}).`);
   }
-  onPhase?.('thinking');
 
   let full = '';
   await readLines(res, (line) => {
@@ -457,14 +491,14 @@ async function streamWebllm({ messages, model, onToken, signal, onStatus }) {
  * @returns {Promise<string>} the full reply text
  * @throws {Error} with a human-readable message on failure
  */
-export async function streamChat({ messages, model, provider, temperature, onToken, onStatus, onPhase, signal } = {}) {
+export async function streamChat({ messages, model, provider, temperature, onToken, onStatus, signal } = {}) {
   const resolved = provider || (await resolveProvider());
   const chosen = model || loadModel(resolved);
   const temp = Number.isFinite(temperature) ? temperature : loadTemperature();
 
-  if (resolved === 'groq') return streamGroq({ messages, model: chosen, temperature: temp, onToken, onPhase, signal });
+  if (resolved === 'groq') return streamGroq({ messages, model: chosen, temperature: temp, onToken, signal });
   if (resolved === 'webllm') return streamWebllm({ messages, model: chosen, temperature: temp, onToken, signal, onStatus });
-  return streamOllama({ messages, model: chosen, temperature: temp, onToken, onPhase, signal });
+  return streamOllama({ messages, model: chosen, temperature: temp, onToken, signal });
 }
 
 /** Role/content pairs -> chat messages, dropping empties. */

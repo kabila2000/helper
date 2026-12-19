@@ -5,14 +5,18 @@ import {
   loadProvider, saveProvider, loadGroqKey, saveGroqKey, verifyGroqKey,
   resolveProvider, acknowledgeWebllm, webllmAcknowledged, unloadWebllm,
   loadTemperature, saveTemperature,
+  estimateTokens, contextTokens, tokenLevel, CONTEXT_BUDGET,
 } from '../ai.js';
-import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash } from '../prompt.js';
+import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash, describeLocation, styleSuffix, nextStyle, styleInfo, contextChips, addPrompt, removePrompt } from '../prompt.js';
+import { formatTime, SHORTCUTS, matchShortcut, nextIndex } from '../shortcuts.js';
 import { mdToHtml } from '../mdhtml.js';
 import { getFramework } from '../frameworks/index.js';
 
 const MAX_HISTORY = 12;
 const CHAT_KEY = 'helper.ai.chat.v1';
 const DEEP_KEY = 'helper.ai.deepThink';
+const STYLE_KEY = 'helper.ai.style';
+const PROMPTS_KEY = 'helper.ai.prompts.v1';
 
 /** Deep-think: slower, layered thinking + a prompt that rewards working it out. */
 function loadDeep() {
@@ -31,11 +35,48 @@ function saveDeep(on) {
   }
 }
 
+/** Answer style (balanced | concise | teacher) — persisted per browser. */
+function loadStyle() {
+  try {
+    return globalThis.localStorage?.getItem(STYLE_KEY) || 'balanced';
+  } catch {
+    return 'balanced';
+  }
+}
+
+function saveStyle(id) {
+  try {
+    globalThis.localStorage?.setItem(STYLE_KEY, id);
+  } catch {
+    /* storage unavailable — the style still works for this page view */
+  }
+}
+
+/** The saved prompt library ([{id, text, ts}], newest first). */
+function loadPrompts() {
+  try {
+    const raw = globalThis.localStorage?.getItem(PROMPTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((p) => p && typeof p.id === 'string' && typeof p.text === 'string' && p.text);
+  } catch {
+    return [];
+  }
+}
+
+function savePrompts(list) {
+  try {
+    globalThis.localStorage?.setItem(PROMPTS_KEY, JSON.stringify(list.slice(0, 50)));
+  } catch {
+    /* storage full or blocked — the library just will not survive a reload */
+  }
+}
+
 /** Saves the conversation so a reload does not lose it (capped, best-effort). */
 function saveChat(history) {
   try {
-    // Keep only content — stats/followups are cheap to recompute, but skip them.
-    const slim = history.slice(-MAX_HISTORY).map(({ role, content }) => ({ role, content }));
+    // Keep content + send time (stats/followups are cheap to recompute).
+    const slim = history.slice(-MAX_HISTORY).map(({ role, content, ts, ctx }) => ({ role, content, ts, ctx }));
     globalThis.localStorage?.setItem(CHAT_KEY, JSON.stringify(slim));
   } catch {
     /* storage full or blocked — the chat just will not survive a reload */
@@ -118,9 +159,12 @@ export function mountAssistant(ctx) {
   let thinkStart = 0;
   let thinkLabel = null; // current waiting-phase label node (rebuilt per render)
   let thinkElapsed = null; // current elapsed counter node
-  let thinkRowReach = null; // pipeline row: reaching the model
-  let thinkRowWait = null; // pipeline row: waiting for first words
   let deep = loadDeep(); // deep-think mode: slower phases + reasoning-first prompt
+  let style = loadStyle(); // answer style: balanced | concise | teacher
+  let prompts = loadPrompts(); // saved prompt library (newest first)
+  let findQuery = ''; // active find-in-chat query ('' = off)
+  let findIndex = -1; // which match is current
+  let findMarks = []; // the highlighted <mark> nodes
   let models = null; // null = not checked yet
   let providerSetting = loadProvider(); // 'auto' | 'ollama' | 'groq' | 'webllm'
   let activeProvider = null; // what 'auto' resolved to for the current list
@@ -150,16 +194,52 @@ export function mountAssistant(ctx) {
     type: 'button',
     hidden: true,
     text: '↓ New words',
-    onClick: () => {
-      messagesNode.scrollTop = messagesNode.scrollHeight;
-      newWordsPill.hidden = true;
-    },
+    onClick: () => scrollToBottom(true),
+  });
+  // Always available while scrolled up (the pill only exists mid-stream).
+  const jumpBtn = el('button', {
+    class: 'ai-jump',
+    type: 'button',
+    hidden: true,
+    text: '↓ Latest',
+    title: 'Jump to the newest message',
+    onClick: () => scrollToBottom(true),
+  });
+  // Live estimate of the context the next message will carry.
+  const tokenBadge = el('button', {
+    class: 'ai-tok',
+    type: 'button',
+    hidden: true,
+    title: 'Estimated context size — click to inspect what the AI sees',
+    text: '~0 tok',
+    onClick: () => toggleInspect(true),
   });
   const startersNode = el('div', { class: 'ai-starters' });
   const statusNode = el('div', { class: 'ai-status', hidden: true });
   const slashNode = el('div', { class: 'ai-slash', hidden: true, role: 'listbox', 'aria-label': 'Slash commands' });
   let slashMatches = [];
   let slashIndex = 0;
+  // Find-in-chat bar (lives directly under the header).
+  const findInput = el('input', {
+    class: 'ai-find-input',
+    type: 'search',
+    placeholder: 'Find in chat…',
+    'aria-label': 'Find in chat',
+  });
+  const findCount = el('span', { class: 'ai-find-count', text: '' });
+  const findPrev = el('button', {
+    class: 'ai-find-nav', type: 'button', text: '↑', title: 'Previous match (Shift+Enter)',
+    onClick: () => stepFind(-1),
+  });
+  const findNext = el('button', {
+    class: 'ai-find-nav', type: 'button', text: '↓', title: 'Next match (Enter)',
+    onClick: () => stepFind(1),
+  });
+  const findClose = el('button', {
+    class: 'ai-find-nav', type: 'button', text: '×', title: 'Close find (Esc)',
+    onClick: () => closeFind(),
+  });
+  const findBar = el('div', { class: 'ai-find', hidden: true }, findInput, findCount, findPrev, findNext, findClose);
   const input = el('textarea', {
     class: 'ai-input',
     rows: 1,
@@ -193,6 +273,19 @@ export function mountAssistant(ctx) {
       toast(deep ? 'Deep think on — slower, more careful answers.' : 'Deep think off.');
     },
   });
+  const styleBtn = el('button', {
+    class: 'ai-style',
+    type: 'button',
+    'aria-label': 'Change answer style',
+    text: '⚖',
+    onClick: () => {
+      style = nextStyle(style);
+      saveStyle(style);
+      syncStyleUI();
+      const s = styleInfo(style);
+      toast(`Answer style: ${s.label}.`);
+    },
+  });
   const exportBtn = el('button', {
     class: 'ai-export',
     type: 'button',
@@ -208,6 +301,30 @@ export function mountAssistant(ctx) {
     'aria-label': 'Inspect AI context',
     text: '👁',
     onClick: () => toggleInspect(),
+  });
+  const helpBtn = el('button', {
+    class: 'ai-export',
+    type: 'button',
+    title: 'Keyboard shortcuts (?)',
+    'aria-label': 'Keyboard shortcuts',
+    text: '?',
+    onClick: () => toggleHelp(),
+  });
+  const findBtn = el('button', {
+    class: 'ai-export',
+    type: 'button',
+    title: 'Find in this chat',
+    'aria-label': 'Find in chat',
+    text: '🔍',
+    onClick: () => (findBar.hidden ? openFind() : closeFind()),
+  });
+  const libBtn = el('button', {
+    class: 'ai-export',
+    type: 'button',
+    title: 'Prompt library — saved questions you can reuse',
+    'aria-label': 'Open prompt library',
+    text: '⭐',
+    onClick: () => toggleLibrary(),
   });
   const expandBtn = el('button', {
     class: 'ai-expand',
@@ -312,18 +429,21 @@ export function mountAssistant(ctx) {
       { class: 'ai-head' },
       el('strong', { text: '✨ Helper AI' }),
       contextChip,
-      el('div', { class: 'ai-head-actions' }, gearBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
+      tokenBadge,
+      el('div', { class: 'ai-head-actions' }, gearBtn, helpBtn, findBtn, libBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
         el('button', { class: 'ai-close', type: 'button', 'aria-label': 'Close assistant', text: '×', onClick: () => togglePanel(false) }))
     ),
+    findBar,
     settingsRow,
     statusNode,
-    el('div', { class: 'ai-msgwrap' }, messagesNode, newWordsPill),
+    el('div', { class: 'ai-msgwrap' }, messagesNode, newWordsPill, jumpBtn),
     startersNode,
     slashNode,
     el(
       'form',
       { class: 'ai-composer', onSubmit: (e) => { e.preventDefault(); send(); } },
       input,
+      styleBtn,
       deepBtn,
       sendBtn
     )
@@ -331,6 +451,15 @@ export function mountAssistant(ctx) {
 
   const root = el('div', { class: 'ai-root' }, panel, hint, fab);
   document.body.append(root);
+
+  /** Reflects the answer style on the cycle button. */
+  function syncStyleUI() {
+    const s = styleInfo(style);
+    styleBtn.textContent = s.emoji;
+    styleBtn.title = `Answer style: ${s.label} — click to change`;
+    styleBtn.classList.toggle('ai-style-on', style !== 'balanced');
+  }
+  syncStyleUI();
 
   // --- Context inspector (👁) ----------------------------------------------
   // Shows the exact context, rules and settings the model receives.
@@ -353,10 +482,20 @@ export function mountAssistant(ctx) {
   );
   panel.append(inspectNode);
 
+  /** Hides every panel overlay — openers call this before showing themselves. */
+  function closeOverlays() {
+    inspectNode.hidden = true;
+    helpNode.hidden = true;
+    libraryNode.hidden = true;
+  }
+
   function toggleInspect(force) {
     const show = force ?? inspectNode.hidden;
-    inspectNode.hidden = !show;
-    if (show) renderInspect();
+    closeOverlays(); // one overlay at a time
+    if (show) {
+      inspectNode.hidden = false;
+      renderInspect();
+    }
   }
 
   async function renderInspect() {
@@ -376,6 +515,7 @@ export function mountAssistant(ctx) {
       ['Provider', PROVIDER_LABELS[activeProvider || providerSetting] || providerSetting],
       ['Model', model],
       ['Creativity', loadTemperature().toFixed(1)],
+      ['Answer style', styleInfo(style).label],
       ['Deep think', deep ? 'ON' : 'off'],
       ['History', `${history.length} message${history.length === 1 ? '' : 's'} · ~${Math.round(historyChars / 4)} tok`],
       ['Problem', session ? `${session.title} (${session.category}, ${session.status})` : 'none open'],
@@ -404,6 +544,263 @@ export function mountAssistant(ctx) {
     toggleInspect(false);
   });
 
+  // --- Shortcuts overlay (?) -------------------------------------------------
+  // Reuses the inspector's overlay styling; opened by the header ? button,
+  // the ? key (when not typing), and documented in SHORTCUTS so the list and
+  // the real bindings can never drift apart.
+
+  const helpNode = el(
+    'div',
+    { class: 'ai-inspect ai-help', hidden: true, role: 'dialog', 'aria-label': 'Keyboard shortcuts' },
+    el(
+      'div',
+      { class: 'ai-inspect-head' },
+      el('strong', { text: '⌨ Keyboard shortcuts' }),
+      el('button', {
+        class: 'ai-close',
+        type: 'button',
+        'aria-label': 'Close shortcuts',
+        text: '×',
+        onClick: () => toggleHelp(false),
+      })
+    ),
+    el(
+      'div',
+      { class: 'ai-inspect-body' },
+      ...SHORTCUTS.map((s) =>
+        el(
+          'div',
+          { class: 'ai-help-row' },
+          el('kbd', { class: 'ai-help-keys', text: s.keys }),
+          el('span', { class: 'ai-help-what', text: s.what })
+        )
+      )
+    )
+  );
+  panel.append(helpNode);
+
+  function toggleHelp(force) {
+    const show = force ?? helpNode.hidden;
+    closeOverlays(); // one overlay at a time
+    if (show) {
+      helpNode.hidden = false;
+      helpNode.querySelector('.ai-close')?.focus();
+    }
+  }
+
+  helpNode.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleHelp(false);
+  });
+
+  // --- Prompt library (⭐) ---------------------------------------------------
+  // Saved questions you can re-send later. ⭐ on any question files it away;
+  // the header ⭐ opens the library (use / delete / save the current draft).
+
+  const libBody = el('div', { class: 'ai-inspect-body' });
+  const libraryNode = el(
+    'div',
+    { class: 'ai-inspect ai-library', hidden: true, role: 'dialog', 'aria-label': 'Prompt library' },
+    el(
+      'div',
+      { class: 'ai-inspect-head' },
+      el('strong', { text: '⭐ Prompt library' }),
+      el('button', {
+        class: 'ai-close',
+        type: 'button',
+        'aria-label': 'Close prompt library',
+        text: '×',
+        onClick: () => toggleLibrary(false),
+      })
+    ),
+    libBody
+  );
+  panel.append(libraryNode);
+
+  function renderLibrary() {
+    const draft = input.value.trim();
+    const rows = prompts.map((p) =>
+      el(
+        'div',
+        { class: 'ai-lib-row' },
+        el('button', {
+          class: 'ai-lib-text',
+          type: 'button',
+          text: p.text,
+          title: 'Use this prompt',
+          onClick: () => {
+            input.value = p.text;
+            autoGrow();
+            toggleLibrary(false);
+            input.focus();
+          },
+        }),
+        el('button', {
+          class: 'ai-lib-del',
+          type: 'button',
+          text: '🗑',
+          title: 'Remove from library',
+          'aria-label': 'Remove this prompt from the library',
+          onClick: () => {
+            prompts = removePrompt(prompts, p.id);
+            savePrompts(prompts);
+            renderLibrary();
+          },
+        })
+      )
+    );
+    mount(
+      libBody,
+      ...(prompts.length
+        ? rows
+        : [
+            el('p', {
+              class: 'ai-lib-empty',
+              text: 'No saved prompts yet — hit ⭐ on any question you ask, or save your draft below.',
+            }),
+          ]),
+      ...(draft
+        ? [
+            el(
+              'div',
+              { class: 'ai-lib-actions' },
+              el('button', {
+                class: 'btn btn-primary btn-sm',
+                type: 'button',
+                text: `⭐ Save “${draft.slice(0, 40)}${draft.length > 40 ? '…' : ''}”`,
+                onClick: () => savePrompt(draft),
+              })
+            ),
+          ]
+        : [])
+    );
+  }
+
+  function toggleLibrary(force) {
+    const show = force ?? libraryNode.hidden;
+    closeOverlays(); // one overlay at a time
+    if (show) {
+      libraryNode.hidden = false;
+      renderLibrary();
+      libraryNode.querySelector('.ai-close')?.focus();
+    }
+  }
+
+  libraryNode.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleLibrary(false);
+  });
+
+  function savePrompt(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    const existed = prompts.some((p) => p.text === t);
+    prompts = addPrompt(prompts, t);
+    savePrompts(prompts);
+    toast(existed ? 'Already in your prompt library ⭐' : 'Saved to your prompt library ⭐');
+    if (!libraryNode.hidden) renderLibrary();
+  }
+
+  // --- Find in chat (🔍) -----------------------------------------------------
+
+  function openFind() {
+    findBar.hidden = false;
+    findInput.focus();
+    findInput.select();
+  }
+
+  function closeFind() {
+    findBar.hidden = true;
+    findInput.value = '';
+    findQuery = '';
+    findIndex = -1;
+    renderHistory(); // rebuilds without the highlights
+    input.focus();
+  }
+
+  /**
+   * Highlights every occurrence of `q` in the rendered messages and keeps
+   * findMarks/findIndex in sync. jump:false refreshes highlights in place
+   * (used after a re-render) without moving the reader.
+   */
+  function applyFind(q, { jump = true } = {}) {
+    findQuery = q;
+    findMarks = [];
+    if (!q) {
+      findCount.textContent = '';
+      findPrev.disabled = findNext.disabled = true;
+      return;
+    }
+    const walker = document.createTreeWalker(messagesNode, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const lowerQ = q.toLowerCase();
+    for (const node of nodes) {
+      const raw = node.nodeValue;
+      const lower = raw.toLowerCase();
+      let i = lower.indexOf(lowerQ);
+      if (i === -1) continue;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      while (i !== -1) {
+        if (i > last) frag.append(raw.slice(last, i));
+        const mark = document.createElement('mark');
+        mark.className = 'ai-find-mark';
+        mark.textContent = raw.slice(i, i + q.length);
+        frag.append(mark);
+        findMarks.push(mark);
+        last = i + q.length;
+        i = lower.indexOf(lowerQ, last);
+      }
+      if (last < raw.length) frag.append(raw.slice(last));
+      node.parentNode.replaceChild(frag, node);
+    }
+    if (findIndex < 0 || findIndex >= findMarks.length) findIndex = findMarks.length ? 0 : -1;
+    if (jump && findIndex >= 0) scrollToMatch(findIndex);
+    syncFindUI();
+  }
+
+  function syncFindUI() {
+    findCount.textContent = findMarks.length ? `${findIndex + 1} / ${findMarks.length}` : findQuery ? '0 / 0' : '';
+    findPrev.disabled = findNext.disabled = !findMarks.length;
+    findMarks.forEach((m, i) => m.classList.toggle('is-current', i === findIndex));
+  }
+
+  function stepFind(delta) {
+    if (!findMarks.length) return;
+    findIndex = nextIndex(findIndex, findMarks.length, delta);
+    scrollToMatch(findIndex);
+    syncFindUI();
+  }
+
+  function scrollToMatch(i) {
+    const mark = findMarks[i];
+    if (!mark) return;
+    const mRect = messagesNode.getBoundingClientRect();
+    const kRect = mark.getBoundingClientRect();
+    messagesNode.scrollTop += kRect.top - mRect.top - mRect.height / 2 + kRect.height / 2;
+  }
+
+  findInput.addEventListener('input', () => {
+    findIndex = -1;
+    applyFind(findInput.value.trim(), { jump: true });
+  });
+
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      stepFind(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation(); // do not also exit fullscreen / close the panel
+      closeFind();
+    }
+  });
+
   /** Reflects deep-think state on the button and the waiting animation. */
   function syncDeepUI() {
     deepBtn.classList.toggle('ai-deep-on', deep);
@@ -415,12 +812,28 @@ export function mountAssistant(ctx) {
   }
   syncDeepUI();
 
-  // Scrolling back to the bottom yourself dismisses the pill.
+  // --- Scroll helpers ------------------------------------------------------
+  const nearBottom = () =>
+    messagesNode.scrollHeight - messagesNode.scrollTop - messagesNode.clientHeight < 80;
+
+  function scrollToBottom(smooth = false) {
+    messagesNode.scrollTo({ top: messagesNode.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    newWordsPill.hidden = true;
+    jumpBtn.hidden = true;
+  }
+
+  /** The jump button mirrors the scroll position; the pill only exists mid-stream. */
+  function syncJump() {
+    jumpBtn.hidden = nearBottom();
+  }
+
+  // Scrolling back to the bottom yourself dismisses the pill and jump button.
   messagesNode.addEventListener('scroll', () => {
-    if (
-      messagesNode.scrollHeight - messagesNode.scrollTop - messagesNode.clientHeight < 80
-    ) {
+    if (nearBottom()) {
       newWordsPill.hidden = true;
+      jumpBtn.hidden = true;
+    } else {
+      jumpBtn.hidden = false;
     }
   });
 
@@ -454,11 +867,38 @@ export function mountAssistant(ctx) {
   fab.title = `Open assistant (${shortcutLabel})`;
 
   document.addEventListener('keydown', (e) => {
-    if (e.key?.toLowerCase() !== 'k') return;
-    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-    e.preventDefault();
-    togglePanel();
+    const target = e.target;
+    const inText = /input|textarea|select/i.test(target?.tagName || '') || target?.isContentEditable;
+    const action = matchShortcut(e, { typing: inText, composer: target === input });
+    if (!action) return;
+    if (action === 'toggle') {
+      e.preventDefault();
+      togglePanel();
+      return;
+    }
+    if (panel.hidden) return; // the rest only apply with the panel open
+    if (action === 'help') {
+      e.preventDefault();
+      toggleHelp();
+    } else if (action === 'regen') {
+      e.preventDefault();
+      if (!busy) regenerate();
+    } else if (action === 'copy') {
+      e.preventDefault();
+      void copyLastReply();
+    }
   });
+
+  /** Copies the newest reply to the clipboard (Alt+C). */
+  async function copyLastReply() {
+    const last = [...history].reverse().find((m) => m.role === 'assistant' && m.content);
+    if (!last) {
+      toast('No reply to copy yet.', 'error');
+      return;
+    }
+    const ok = await copyText(last.content);
+    toast(ok ? 'Reply copied.' : 'Could not copy — your browser blocked it.', ok ? 'ok' : 'error');
+  }
 
   // --- Rendering helpers ---------------------------------------------------
 
@@ -474,8 +914,8 @@ export function mountAssistant(ctx) {
     }
   }
 
-  function addMessage(role, content) {
-    history.push({ role, content });
+  function addMessage(role, content, ctx) {
+    history.push({ role, content, ts: Date.now(), ...(ctx ? { ctx } : {}) });
     while (history.length > MAX_HISTORY) history.shift();
     saveChat(history);
     renderHistory();
@@ -493,9 +933,6 @@ export function mountAssistant(ctx) {
           bubble.classList.add('ai-waiting');
           thinkLabel = el('span', { class: 'ai-think-label', text: 'Thinking…' });
           thinkElapsed = el('span', { class: 'ai-think-elapsed', text: '0s' });
-          // Visible pipeline: each stage lights up as the request actually moves.
-          thinkRowReach = el('span', { class: 'ai-pipe-row is-active', text: 'Reaching the model…' });
-          thinkRowWait = el('span', { class: 'ai-pipe-row', text: 'Waiting for first words…' });
           body.append(
             el(
               'div',
@@ -505,13 +942,6 @@ export function mountAssistant(ctx) {
               el('span', { class: 'ai-dot' }),
               thinkLabel,
               thinkElapsed
-            ),
-            el(
-              'div',
-              { class: 'ai-pipeline', 'aria-hidden': 'true' },
-              el('span', { class: 'ai-pipe-row is-done', text: 'Context ready' }),
-              thinkRowReach,
-              thinkRowWait
             )
           );
         }
@@ -542,6 +972,36 @@ export function mountAssistant(ctx) {
       }
     } else {
       bubble.append(el('div', { class: 'ai-msg-body', text: msg.content }));
+      const chips = contextChips(msg.ctx);
+      if (chips.length) {
+        bubble.append(
+          el(
+            'div',
+            { class: 'ai-ctxchips', title: 'Context attached to this question' },
+            ...chips.map((c) => el('span', { class: 'ai-ctxchip', text: c }))
+          )
+        );
+      }
+    }
+    // Meta row: send time on every message, plus a star on your own questions
+    // to file them away in the prompt library.
+    const time = formatTime(msg.ts);
+    if (time || msg.role === 'user') {
+      const meta = el('div', { class: 'ai-msg-meta' });
+      if (time) meta.append(el('time', { class: 'ai-msg-time', text: time }));
+      if (msg.role === 'user' && msg.content) {
+        meta.append(
+          el('button', {
+            class: 'ai-star',
+            type: 'button',
+            title: 'Save this question to the prompt library',
+            'aria-label': 'Save this question to the prompt library',
+            text: '⭐',
+            onClick: () => savePrompt(msg.content),
+          })
+        );
+      }
+      bubble.append(meta);
     }
     return bubble;
   }
@@ -647,6 +1107,23 @@ export function mountAssistant(ctx) {
       messagesNode.scrollTop = prevScrollTop;
       newWordsPill.hidden = !streamingMsg;
     }
+    syncJump();
+    refreshTokenMeter();
+    // Keep an active find-in-chat highlight in sync with the fresh DOM
+    // (never mid-stream — walking the tree on every token would be wasteful).
+    if (findQuery && !streamingMsg) applyFind(findQuery, { jump: false });
+  }
+
+  /** Recomputes the context meter in the header after every render. */
+  function refreshTokenMeter() {
+    const { route, session } = currentContext(store);
+    const system = buildSystemPrompt({ route, session });
+    const tokens = contextTokens(history, system);
+    tokenBadge.textContent = `~${tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : tokens} tok`;
+    tokenBadge.dataset.level = tokenLevel(tokens);
+    tokenBadge.title =
+      `≈${tokens} tokens of context (working budget ~${Math.round(CONTEXT_BUDGET / 1000)}k) — click to inspect`;
+    tokenBadge.hidden = false;
   }
 
   function renderStarters() {
@@ -840,22 +1317,6 @@ export function mountAssistant(ctx) {
     thinkTimer = null;
     thinkLabel = null;
     thinkElapsed = null;
-    thinkRowReach = null;
-    thinkRowWait = null;
-  }
-
-  /**
-   * Advances the visible pipeline as the request really moves:
-   * 'connecting' → 'thinking' → (first token removes the waiting state).
-   */
-  function pipelinePhase(phase) {
-    if (phase === 'connecting' && thinkRowReach) {
-      thinkRowReach.classList.add('is-active');
-    } else if (phase === 'thinking') {
-      thinkRowReach?.classList.remove('is-active');
-      thinkRowReach?.classList.add('is-done');
-      thinkRowWait?.classList.add('is-active');
-    }
   }
 
   async function send() {
@@ -898,12 +1359,6 @@ export function mountAssistant(ctx) {
     hideSlash();
     startersNode.hidden = true;
     hideStatus();
-    // A retry of the same text reuses the turn already in history.
-    if (!(history[history.length - 1]?.role === 'user' && history[history.length - 1].content === text)) {
-      addMessage('user', text);
-    } else {
-      renderHistory();
-    }
 
     const { route, session } = currentContext(store);
     const insights = session
@@ -914,7 +1369,25 @@ export function mountAssistant(ctx) {
         ? (await import('../knowledge/index.js')).diagnose(session.answers.actual)
         : [];
 
+    // What this question carries — rendered as chips under it, saved with it.
+    const ctx = {
+      where: describeLocation(route),
+      problem: session?.title,
+      insights: insights.length,
+      matches: matches.length,
+      deep,
+      style,
+    };
+
+    // A retry of the same text reuses the turn already in history.
+    if (!(history[history.length - 1]?.role === 'user' && history[history.length - 1].content === text)) {
+      addMessage('user', text, ctx);
+    } else {
+      renderHistory();
+    }
+
     const system = buildSystemPrompt({ route, session, matches, insights }) +
+      styleSuffix(style) +
       (deep
         ? '\n\nDeep-think mode is ON: reason through the problem step by step before answering, show the key steps of that reasoning, and prefer a well-justified answer over a fast one.'
         : '');
@@ -934,7 +1407,6 @@ export function mountAssistant(ctx) {
         provider: resolved,
         signal: controller.signal,
         onStatus: (msg, tone) => (msg ? showStatus(msg, tone || 'warn') : hideStatus()),
-        onPhase: pipelinePhase,
         onToken: (delta) => {
           if (!firstToken) {
             firstToken = true;
@@ -949,6 +1421,7 @@ export function mountAssistant(ctx) {
       const { route: r2, session: s2 } = currentContext(store);
       history.push({
         role: 'assistant',
+        ts: Date.now(),
         content: draft.content,
         followups: followupPrompts(r2, s2, draft.content),
         stats: {
@@ -968,6 +1441,7 @@ export function mountAssistant(ctx) {
           const { route: r3, session: s3 } = currentContext(store);
           history.push({
             role: 'assistant',
+            ts: Date.now(),
             content: draft.content,
             followups: followupPrompts(r3, s3, draft.content),
           });
@@ -981,6 +1455,7 @@ export function mountAssistant(ctx) {
         const { route: r4, session: s4 } = currentContext(store);
         history.push({
           role: 'assistant',
+          ts: Date.now(),
           content: draft.content,
           followups: followupPrompts(r4, s4, draft.content),
           stats: {

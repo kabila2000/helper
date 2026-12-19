@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSystemPrompt, describeLocation, sessionDigest, matrixDigest, starterPrompts, followupPrompts, matchSlash, SLASH_COMMANDS } from '../src/prompt.js';
+import { buildSystemPrompt, describeLocation, sessionDigest, matrixDigest, starterPrompts, followupPrompts, matchSlash, SLASH_COMMANDS, styleSuffix, nextStyle, styleInfo, ANSWER_STYLES, contextChips, addPrompt, removePrompt } from '../src/prompt.js';
 
 const debuggingSession = {
   id: 's1',
@@ -177,4 +177,91 @@ test('slash prompts are non-empty and end ready for typing', () => {
   }
   // The summarize command is a full message, not a prefix — that's fine too.
   assert.ok(SLASH_COMMANDS.some((c) => c.prompt.endsWith(' ') || c.prompt.endsWith('.')));
+});
+
+test('answer styles: balanced is silent, others suffix the prompt', () => {
+  assert.equal(styleSuffix('balanced'), '');
+  assert.equal(styleSuffix('unknown-style'), ''); // unknown behaves like balanced
+  assert.match(styleSuffix('concise'), /concise/i);
+  assert.match(styleSuffix('teacher'), /teach/i);
+  assert.ok(ANSWER_STYLES.length === 3);
+});
+
+test('nextStyle cycles through every style and back', () => {
+  assert.equal(nextStyle('balanced'), 'concise');
+  assert.equal(nextStyle('concise'), 'teacher');
+  assert.equal(nextStyle('teacher'), 'balanced');
+  assert.equal(nextStyle('bogus'), 'balanced'); // unknown → first
+  // Full cycle lands where it started.
+  let s = 'balanced';
+  for (let i = 0; i < 3; i++) s = nextStyle(s);
+  assert.equal(s, 'balanced');
+});
+
+test('styleInfo falls back to the default style', () => {
+  assert.equal(styleInfo('teacher').id, 'teacher');
+  assert.equal(styleInfo('nope').id, 'balanced');
+  assert.equal(styleInfo(undefined).id, 'balanced');
+});
+
+test('contextChips describe exactly what was attached', () => {
+  assert.deepEqual(contextChips(), []);
+  assert.deepEqual(contextChips({}), []);
+
+  const full = contextChips({
+    where: 'the home screen',
+    problem: 'Wifi keeps dropping',
+    insights: 3,
+    matches: 2,
+    deep: true,
+    style: 'teacher',
+  });
+  assert.deepEqual(full, [
+    '🐞 Wifi keeps dropping',
+    '💡 3 insights',
+    '📚 2 KB matches',
+    '🧠 deep',
+    '🎓 Teacher',
+  ]);
+
+  // problem wins over the generic location; singular forms; no style chip when balanced
+  const minimal = contextChips({ where: 'home', problem: 'Late rent', insights: 1, matches: 1, style: 'balanced' });
+  assert.deepEqual(minimal, ['🐞 Late rent', '💡 1 insight', '📚 1 KB match']);
+  assert.deepEqual(contextChips({ where: 'the library' }), ['📍 the library']);
+});
+
+test('addPrompt keeps the library newest-first, deduped and capped', () => {
+  const one = addPrompt([], '  Fix the leak first  ', 3);
+  assert.equal(one.length, 1);
+  assert.equal(one[0].text, 'Fix the leak first'); // trimmed
+  assert.ok(one[0].id && one[0].ts);
+
+  const two = addPrompt(one, 'Call the plumber', 3);
+  assert.equal(two.length, 2);
+  assert.equal(two[0].text, 'Call the plumber'); // newest first
+
+  // exact duplicate moves to the top instead of repeating
+  const dedup = addPrompt(two, 'Fix the leak first', 3);
+  assert.equal(dedup.length, 2);
+  assert.equal(dedup[0].text, 'Fix the leak first');
+
+  // cap drops the oldest
+  let list = [];
+  for (const t of ['a', 'b', 'c', 'd']) list = addPrompt(list, t, 3);
+  assert.equal(list.length, 3);
+  assert.equal(list[0].text, 'd');
+  assert.equal(list.at(-1).text, 'b');
+
+  // empty text is ignored
+  assert.equal(addPrompt([], '   ', 3).length, 0);
+});
+
+test('removePrompt deletes by id without touching anything else', () => {
+  const list = addPrompt(addPrompt([], 'one'), 'two');
+  const id = list[0].id;
+  const out = removePrompt(list, id);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, 'one');
+  assert.equal(removePrompt(list, 'missing-id').length, 2); // unknown id: no-op
+  assert.equal(list.length, 2); // input untouched
 });

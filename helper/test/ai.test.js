@@ -5,6 +5,7 @@ import {
   loadProvider, saveProvider, PROVIDERS, resolveProvider,
   GROQ_DEFAULT_MODEL, WEBLLM_DEFAULT_MODEL,
   loadTemperature, saveTemperature, DEFAULT_TEMPERATURE,
+  estimateTokens, historyTokens, contextTokens, tokenLevel, CONTEXT_BUDGET,
 } from '../src/ai.js';
 
 test('toMessages builds a system-first message list', () => {
@@ -76,4 +77,35 @@ test('models are stored per provider', () => {
   assert.doesNotThrow(() => saveModel('llama-3.1-8b-instant', 'groq'));
   assert.equal(loadModel('groq'), GROQ_DEFAULT_MODEL); // still no storage in Node
   assert.equal(loadModel('ollama'), DEFAULT_MODEL); // untouched by the groq write
+});
+
+test('estimateTokens approximates at ~4 chars per token', () => {
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens(null), 0);
+  assert.equal(estimateTokens('abcd'), 1);
+  assert.equal(estimateTokens('a'.repeat(400)), 100);
+  assert.equal(estimateTokens('four score and seven years ago'), 8); // ceil(31/4)
+});
+
+test('historyTokens and contextTokens add up', () => {
+  const history = [
+    { role: 'user', content: 'a'.repeat(40) }, // 10
+    { role: 'assistant', content: 'b'.repeat(80) }, // 20
+  ];
+  assert.equal(historyTokens(history), 30);
+  assert.equal(historyTokens([]), 0);
+
+  // system + history + 32 tokens of framing slack
+  assert.equal(contextTokens(history, 'c'.repeat(40)), 10 + 30 + 32);
+  assert.equal(contextTokens([], ''), 32);
+});
+
+test('tokenLevel steps ok → warn → hot against the budget', () => {
+  assert.equal(CONTEXT_BUDGET, 4096);
+  assert.equal(tokenLevel(0), 'ok');
+  assert.equal(tokenLevel(3071), 'ok'); // just under 75%
+  assert.equal(tokenLevel(3072), 'warn'); // exactly 75%
+  assert.equal(tokenLevel(3686), 'warn'); // just under 90%
+  assert.equal(tokenLevel(3687), 'hot'); // just over 90%
+  assert.equal(tokenLevel(CONTEXT_BUDGET * 2), 'hot');
 });
