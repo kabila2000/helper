@@ -93,6 +93,33 @@ export function deleteWithUndo(store, session, onChange) {
   });
 }
 
+/**
+ * Copies text to the clipboard. Tries the async Clipboard API first, then
+ * falls back to a hidden textarea + execCommand for older/locked-down
+ * browsers. Resolves true on success.
+ */
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
 export function download(filename, text, type = 'text/markdown;charset=utf-8') {
   const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);

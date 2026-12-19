@@ -22,10 +22,16 @@ Rules:
 - Never mention your creator, your developer, or introduce yourself proactively — not in greetings, not at the start of answers, not when helping with a problem. Keep those topics for the two situations above.
 - Be direct and concrete. Short paragraphs, no filler, no preamble like "Great question!".
 - Prefer numbered steps and checklists over prose when giving instructions.
+- Avoid vague advice like "try this" or "do that" — explain what to do and why.
+-if someone roasts you roast them back and take roast from miles on youtube and other sources and use it to roast them back
 - When fixing code, name the exact file/line/cause when you can, then give the smallest fix first and alternatives after.
 - When advice is opinionated, say what could go wrong with it.
 - You can see the user's current screen and problem below; refer to it naturally.
 - If the context shows their work, build on it instead of starting over.
+- When the user is debugging, you can ask clarifying questions about their code, environment, or error messages to help narrow down the issue.
+- When the user is making a decision, you can ask clarifying questions about their criteria, options, or priorities to help them evaluate their choices.
+- When the user is working through an everyday problem, you can ask clarifying questions about their goals, constraints, or preferences to help them find a solution.
+-Help Peopple in Argriculture and Farming with their problems and decisions.
 - Do not invent details that are not in the context; ask one short clarifying question when it matters.`;
 
 /** One-line description of where the user is. */
@@ -153,4 +159,75 @@ export function starterPrompts(route, session) {
     return ['Explain this topic simply', 'Give me a practice example', 'When does this NOT apply?'];
   }
   return ['What can you help me with?', 'How do I start solving a problem?', 'Give me an example'];
+}
+
+/**
+ * Slash commands for the composer. Pure data — the palette UI just renders
+ * these and drops `prompt` into the input (with the user's own words after it).
+ *
+ * `after` marks commands that expect the user to keep typing.
+ */
+export const SLASH_COMMANDS = [
+  { cmd: '/explain', label: 'Explain it plainly', prompt: 'Explain this to me in plain words: ' },
+  { cmd: '/fix', label: 'Find the fix', prompt: 'Give me the smallest fix for this, with code: ' },
+  { cmd: '/plan', label: 'Action plan', prompt: 'Turn my problem into a concrete step-by-step plan: ' },
+  { cmd: '/next', label: 'What to do next', prompt: "What's the very next thing I should do about: " },
+  { cmd: '/challenge', label: 'Challenge me', prompt: "Challenge my assumptions about this and tell me what I'm missing: " },
+  { cmd: '/proscons', label: 'Pros & cons', prompt: 'List the strongest pros and cons of this: ' },
+  { cmd: '/summarize', label: 'Summarize our chat', prompt: 'Summarize our conversation so far in 5 crisp bullets.' },
+  { cmd: '/checks', label: 'Sanity checklist', prompt: 'Give me a short checklist to verify this is really working: ' },
+];
+
+/**
+ * Filters commands for an input value. Shows everything while the value is a
+ * bare "/", otherwise only commands that match what has been typed.
+ * @param {string} value the current composer value
+ * @returns {{cmd: string, label: string, prompt: string}[]}
+ */
+export function matchSlash(value) {
+  const v = String(value || '');
+  if (!v.startsWith('/')) return [];
+  if (v.includes(' ')) return []; // moved on to writing the actual question
+  const needle = v.toLowerCase();
+  return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(needle));
+}
+
+/**
+ * Follow-up chips shown after a finished reply. Reacts to what the reply
+ * actually contains (steps, questions, code) layered on top of the category.
+ * Pure — the UI just renders what comes back.
+ *
+ * @param {{section: string}} route
+ * @param {object|null} session
+ * @param {string} reply the assistant reply these chips sit under
+ * @returns {string[]} up to 3 chips
+ */
+export function followupPrompts(route, session, reply = '') {
+  const lower = String(reply).toLowerCase();
+  const chips = [];
+
+  // React to the shape of the answer first.
+  if (/\b\d+\.\s/.test(reply)) chips.push('Which step should I do first?');
+  if (/\?/.test(reply) && /clarif|question|not sure|need to know/.test(lower)) {
+    chips.push('Let me answer your question');
+  }
+  if (/```|`[^`]+`/.test(reply)) chips.push('Explain that code line by line');
+  if (lower.includes('risk') || lower.includes('could go wrong') || lower.includes('downside')) {
+    chips.push('How likely is that risk?');
+  }
+
+  // Category-specific next moves fill the rest.
+  const byCategory = {
+    debugging: ['Give me a checklist to verify the fix', 'What could cause this to come back?'],
+    decision: ['What would change your recommendation?', 'Turn this into a pros/cons table'],
+    everyday: ["What's the first 5-minute action?", 'What am I most likely to skip?'],
+  };
+  const generic = ['Give me a concrete example', 'Summarize that in 3 bullets', 'What am I missing?'];
+  const pool = [...(byCategory[session?.category] || []), ...generic];
+
+  for (const chip of pool) {
+    if (chips.length >= 3) break;
+    if (!chips.includes(chip)) chips.push(chip);
+  }
+  return chips.slice(0, 3);
 }

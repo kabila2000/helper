@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSystemPrompt, describeLocation, sessionDigest, matrixDigest, starterPrompts } from '../src/prompt.js';
+import { buildSystemPrompt, describeLocation, sessionDigest, matrixDigest, starterPrompts, followupPrompts, matchSlash, SLASH_COMMANDS } from '../src/prompt.js';
 
 const debuggingSession = {
   id: 's1',
@@ -125,4 +125,56 @@ test('starterPrompts change with context', () => {
   const home = starterPrompts({ section: 'home' }, null);
   assert.ok(home.length >= 3);
   assert.ok(home.every((p) => typeof p === 'string' && p.length > 0));
+});
+
+test('followupPrompts react to the shape of the reply', () => {
+  const numbered = followupPrompts({ section: 'session' }, { category: 'debugging' },
+    'First, check the cable.\n2. Then restart.\n3. Finally update drivers.');
+  assert.ok(numbered.includes('Which step should I do first?'));
+
+  const code = followupPrompts({ section: 'session' }, null, 'Run `npm test` to see it.');
+  assert.ok(code.includes('Explain that code line by line'));
+
+  const risky = followupPrompts({ section: 'session' }, null, 'The main risk here is data loss.');
+  assert.ok(risky.includes('How likely is that risk?'));
+});
+
+test('followupPrompts always return 3 distinct non-empty chips', () => {
+  for (const session of [null, { category: 'debugging' }, { category: 'decision' }, { category: 'everyday' }]) {
+    const chips = followupPrompts({ section: 'home' }, session, '');
+    assert.equal(chips.length, 3);
+    assert.equal(new Set(chips).size, 3);
+    assert.ok(chips.every((c) => typeof c === 'string' && c.length > 0));
+  }
+});
+
+test('followupPrompts prefer category-specific suggestions', () => {
+  const dbg = followupPrompts({ section: 'session' }, { category: 'debugging' }, 'Try restarting it.');
+  assert.ok(dbg.some((c) => /checklist|come back/i.test(c)));
+
+  const every = followupPrompts({ section: 'session' }, { category: 'everyday' }, 'Start small.');
+  assert.ok(every.some((c) => /5-minute|skip/i.test(c)));
+});
+
+test('matchSlash only responds to a leading slash word', () => {
+  assert.deepEqual(matchSlash('hello'), []); // no slash
+  assert.deepEqual(matchSlash('fix / this'), []); // slash mid-text
+  assert.deepEqual(matchSlash('/fix the bug later'), []); // moved on to words
+
+  const all = matchSlash('/');
+  assert.ok(all.length >= 6);
+  assert.ok(all.every((c) => c.cmd.startsWith('/') && c.label && c.prompt));
+
+  const narrowed = matchSlash('/pla');
+  assert.equal(narrowed.length, 1);
+  assert.equal(narrowed[0].cmd, '/plan');
+});
+
+test('slash prompts are non-empty and end ready for typing', () => {
+  for (const c of SLASH_COMMANDS) {
+    assert.ok(c.cmd.startsWith('/') && !c.cmd.includes(' '));
+    assert.ok(c.prompt.length > 0);
+  }
+  // The summarize command is a full message, not a prefix — that's fine too.
+  assert.ok(SLASH_COMMANDS.some((c) => c.prompt.endsWith(' ') || c.prompt.endsWith('.')));
 });
