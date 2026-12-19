@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex } from '../src/shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex, summarizeChat } from '../src/shortcuts.js';
 
 test('formatTime renders local HH:MM and blanks bad input', () => {
   const ts = new Date(2026, 11, 19, 9, 5).getTime(); // 09:05 local
@@ -72,4 +72,25 @@ test('nextIndex wraps around in both directions', () => {
   assert.equal(nextIndex(0, 1, 1), 0); // single match
   assert.equal(nextIndex(0, 0, 1), -1); // no matches
   assert.equal(nextIndex(-1, 3, 1), 0);
+});
+
+test('summarizeChat reports volume, speed, tokens and feedback', () => {
+  const empty = summarizeChat([]);
+  assert.deepEqual(empty, { questions: 0, replies: 0, avgSeconds: null, totalTokens: 0, up: 0, down: 0, noted: 0 });
+
+  const chat = [
+    { role: 'user', content: 'q1' },
+    { role: 'assistant', content: 'a1'.repeat(10), stats: { seconds: '2.0', tokens: 40 }, feedback: 1 },
+    { role: 'user', content: 'q2' },
+    { role: 'assistant', content: 'a2', stats: { seconds: '4.0', tokens: 10 }, feedback: -1, feedbackNote: 'too long' },
+    { role: 'assistant', content: 'no stats here' }, // counted, no timing
+  ];
+  const s = summarizeChat(chat);
+  assert.equal(s.questions, 2);
+  assert.equal(s.replies, 3);
+  assert.equal(s.avgSeconds, 3); // (2 + 4) / 2 — the statless reply is skipped
+  assert.equal(s.totalTokens, 54); // 40 + 10 + ceil(13/4)
+  assert.equal(s.up, 1);
+  assert.equal(s.down, 1);
+  assert.equal(s.noted, 1);
 });

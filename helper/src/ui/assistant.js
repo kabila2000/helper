@@ -8,7 +8,7 @@ import {
   estimateTokens, contextTokens, tokenLevel, CONTEXT_BUDGET,
 } from '../ai.js';
 import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash, describeLocation, styleSuffix, nextStyle, styleInfo, contextChips, addPrompt, removePrompt } from '../prompt.js';
-import { formatTime, SHORTCUTS, matchShortcut, nextIndex } from '../shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat } from '../shortcuts.js';
 import { mdToHtml } from '../mdhtml.js';
 import { getFramework } from '../frameworks/index.js';
 
@@ -75,8 +75,11 @@ function savePrompts(list) {
 /** Saves the conversation so a reload does not lose it (capped, best-effort). */
 function saveChat(history) {
   try {
-    // Keep content + send time (stats/followups are cheap to recompute).
-    const slim = history.slice(-MAX_HISTORY).map(({ role, content, ts, ctx }) => ({ role, content, ts, ctx }));
+    // Keep everything that carries meaning across a reload (stats/followups
+    // for the last reply are cheap to recompute, so those stay ephemeral).
+    const slim = history.slice(-MAX_HISTORY).map(({ role, content, ts, ctx, stats, feedback, feedbackNote }) => ({
+      role, content, ts, ctx, stats, feedback, feedbackNote,
+    }));
     globalThis.localStorage?.setItem(CHAT_KEY, JSON.stringify(slim));
   } catch {
     /* storage full or blocked — the chat just will not survive a reload */
@@ -326,6 +329,14 @@ export function mountAssistant(ctx) {
     text: '⭐',
     onClick: () => toggleLibrary(),
   });
+  const statsBtn = el('button', {
+    class: 'ai-export',
+    type: 'button',
+    title: 'Chat usage stats',
+    'aria-label': 'Chat usage stats',
+    text: '📊',
+    onClick: () => toggleStats(),
+  });
   const expandBtn = el('button', {
     class: 'ai-expand',
     type: 'button',
@@ -430,7 +441,7 @@ export function mountAssistant(ctx) {
       el('strong', { text: '✨ Helper AI' }),
       contextChip,
       tokenBadge,
-      el('div', { class: 'ai-head-actions' }, gearBtn, helpBtn, findBtn, libBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
+      el('div', { class: 'ai-head-actions' }, gearBtn, helpBtn, findBtn, libBtn, statsBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
         el('button', { class: 'ai-close', type: 'button', 'aria-label': 'Close assistant', text: '×', onClick: () => togglePanel(false) }))
     ),
     findBar,
@@ -487,6 +498,7 @@ export function mountAssistant(ctx) {
     inspectNode.hidden = true;
     helpNode.hidden = true;
     libraryNode.hidden = true;
+    statsNode.hidden = true;
   }
 
   function toggleInspect(force) {
@@ -704,6 +716,72 @@ export function mountAssistant(ctx) {
     toast(existed ? 'Already in your prompt library ⭐' : 'Saved to your prompt library ⭐');
     if (!libraryNode.hidden) renderLibrary();
   }
+
+  // --- Usage stats (📊) ------------------------------------------------------
+  // A quick pulse-check of the conversation: volume, speed, tokens, feedback.
+
+  const statsBody = el('div', { class: 'ai-inspect-body' });
+  const statsNode = el(
+    'div',
+    { class: 'ai-inspect ai-stats', hidden: true, role: 'dialog', 'aria-label': 'Chat usage stats' },
+    el(
+      'div',
+      { class: 'ai-inspect-head' },
+      el('strong', { text: '📊 Chat stats' }),
+      el('button', {
+        class: 'ai-close',
+        type: 'button',
+        'aria-label': 'Close stats',
+        text: '×',
+        onClick: () => toggleStats(false),
+      })
+    ),
+    statsBody
+  );
+  panel.append(statsNode);
+
+  function renderStats() {
+    const s = summarizeChat(history);
+    const rows = [
+      ['Questions you asked', String(s.questions)],
+      ['Replies received', String(s.replies)],
+      ['Average reply time', s.avgSeconds === null ? '—' : `${s.avgSeconds}s`],
+      ['Approx. tokens replied', `~${s.totalTokens}`],
+      ['Feedback', `${s.up} 👍 · ${s.down} 👎${s.noted ? ` · ${s.noted} noted` : ''}`],
+      ['Saved prompts', String(prompts.length)],
+      ['Answer style', styleInfo(style).label],
+      ['Deep think', deep ? 'ON' : 'off'],
+      ['History size', `${history.length} / ${MAX_HISTORY}`],
+    ];
+    mount(
+      statsBody,
+      ...rows.map(([k, v]) =>
+        el(
+          'div',
+          { class: 'ai-help-row' },
+          el('span', { class: 'ai-help-what', text: k }),
+          el('strong', { class: 'ai-stat-v', text: v })
+        )
+      )
+    );
+  }
+
+  function toggleStats(force) {
+    const show = force ?? statsNode.hidden;
+    closeOverlays(); // one overlay at a time
+    if (show) {
+      statsNode.hidden = false;
+      renderStats();
+      statsNode.querySelector('.ai-close')?.focus();
+    }
+  }
+
+  statsNode.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleStats(false);
+  });
 
   // --- Find in chat (🔍) -----------------------------------------------------
 
@@ -946,6 +1024,7 @@ export function mountAssistant(ctx) {
           );
         }
       } else if (msg.content) {
+        decorateCodeBlocks(body);
         bubble.append(assistantFooter(msg));
         // Contextual follow-up chips under the latest reply.
         const isLast = history.filter((m) => m.role === 'assistant').at(-1) === msg;
@@ -1038,7 +1117,87 @@ export function mountAssistant(ctx) {
         })
       : null;
 
-    return el('div', { class: 'ai-msg-foot' }, copyBtn, regenBtn, stats);
+    // 👍 / 👍 — persisted with the reply; 👎 opens a "what was wrong?" note.
+    const upBtn = el('button', {
+      class: `ai-fb${msg.feedback === 1 ? ' is-on' : ''}`,
+      type: 'button',
+      text: '👍',
+      title: 'Good reply',
+      'aria-label': 'Good reply',
+      onClick: () => setFeedback(msg, 1),
+    });
+    const downBtn = el('button', {
+      class: `ai-fb${msg.feedback === -1 ? ' is-on' : ''}`,
+      type: 'button',
+      text: '👎',
+      title: 'Bad reply — tell me why',
+      'aria-label': 'Bad reply',
+      onClick: () => setFeedback(msg, -1),
+    });
+
+    const foot = el('div', { class: `ai-msg-foot${msg.feedback === -1 ? ' is-open' : ''}` }, copyBtn, regenBtn, upBtn, downBtn, stats);
+
+    if (msg.feedback === -1) {
+      const noteInput = el('input', {
+        class: 'ai-note-input',
+        type: 'text',
+        placeholder: 'What was wrong? (optional)',
+        value: msg.feedbackNote || '',
+        'aria-label': 'What was wrong with this reply',
+      });
+      foot.append(
+        noteInput,
+        el('button', {
+          class: 'ai-msg-action',
+          type: 'button',
+          text: 'Save note',
+          onClick: () => {
+            const v = noteInput.value.trim();
+            if (v) msg.feedbackNote = v;
+            else delete msg.feedbackNote;
+            saveChat(history);
+            toast(v ? 'Note saved with this reply.' : 'Note cleared.');
+            renderHistory();
+          },
+        })
+      );
+    }
+    if (msg.feedbackNote && msg.feedback !== -1) {
+      foot.append(el('span', { class: 'ai-note', text: `Note: ${msg.feedbackNote}` }));
+    }
+
+    return foot;
+  }
+
+  /** Toggles 👍/👎 on a reply (and re-renders so the state shows). */
+  function setFeedback(msg, v) {
+    msg.feedback = msg.feedback === v ? 0 : v; // clicking again clears it
+    if (msg.feedback === 1) delete msg.feedbackNote; // 👍 makes an old complaint stale
+    saveChat(history);
+    renderHistory();
+    if (msg.feedback === -1) {
+      const note = messagesNode.querySelector('.ai-note-input');
+      note?.focus(); // the "what was wrong?" box is ready for typing
+    }
+  }
+
+  /** Adds a one-click Copy button to every code block in a rendered reply. */
+  function decorateCodeBlocks(body) {
+    for (const pre of body.querySelectorAll('pre')) {
+      if (pre.querySelector('.ai-code-copy')) continue;
+      const code = pre.querySelector('code');
+      pre.append(
+        el('button', {
+          class: 'ai-code-copy',
+          type: 'button',
+          text: 'Copy',
+          onClick: async () => {
+            const ok = await copyText((code || pre).textContent);
+            toast(ok ? 'Code copied.' : 'Could not copy — your browser blocked it.', ok ? 'ok' : 'error');
+          },
+        })
+      );
+    }
   }
 
   /** Drops the last reply and re-asks the same question. */

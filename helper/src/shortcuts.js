@@ -75,3 +75,54 @@ export function nextIndex(current, total, delta) {
   if (total <= 0) return -1;
   return (((current + delta) % total) + total) % total;
 }
+
+// --- Usage stats ----------------------------------------------------------
+
+/**
+ * Summarises a chat for the 📊 overlay: volume, speed, tokens and feedback.
+ * Averages only count replies that actually recorded stats.
+ *
+ * @param {Array} history
+ * @returns {{questions: number, replies: number, avgSeconds: number|null,
+ *   totalTokens: number, up: number, down: number, noted: number}}
+ */
+export function summarizeChat(history = []) {
+  let questions = 0;
+  let replies = 0;
+  let up = 0;
+  let down = 0;
+  let noted = 0;
+  let secondsSum = 0;
+  let secondsN = 0;
+  let totalTokens = 0;
+
+  for (const m of history) {
+    if (m?.role === 'user') {
+      questions += 1;
+    } else if (m?.role === 'assistant') {
+      replies += 1;
+      const secs = Number(m.stats?.seconds);
+      if (Number.isFinite(secs) && secs > 0) {
+        secondsSum += secs;
+        secondsN += 1;
+      }
+      const tok = Number(m.stats?.tokens);
+      totalTokens += Number.isFinite(tok) && tok > 0 ? tok : Math.ceil(String(m.content || '').length / 4);
+      if (m.feedback === 1) up += 1;
+      if (m.feedback === -1) {
+        down += 1;
+        if (m.feedbackNote) noted += 1;
+      }
+    }
+  }
+
+  return {
+    questions,
+    replies,
+    avgSeconds: secondsN ? Math.round((secondsSum / secondsN) * 10) / 10 : null,
+    totalTokens,
+    up,
+    down,
+    noted,
+  };
+}
