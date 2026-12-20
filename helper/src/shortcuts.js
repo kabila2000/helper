@@ -96,6 +96,21 @@ export function stripForSpeech(text) {
     .trim();
 }
 
+// --- Voice auto-send ------------------------------------------------------
+
+/**
+ * Decides whether a finished dictation should send itself. Only when the
+ * session actually heard speech, there is text to send, and no reply is
+ * already streaming.
+ *
+ * @param {{heard?: boolean, text?: string, busy?: boolean}} state
+ * @returns {boolean}
+ */
+export function shouldAutoSend(state) {
+  const { heard, text, busy } = state || {};
+  return Boolean(heard && String(text || '').trim() && !busy);
+}
+
 // --- Usage stats ----------------------------------------------------------
 
 /**

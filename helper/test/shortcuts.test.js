@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex, summarizeChat, stripForSpeech } from '../src/shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex, summarizeChat, stripForSpeech, shouldAutoSend } from '../src/shortcuts.js';
 
 test('formatTime renders local HH:MM and blanks bad input', () => {
   const ts = new Date(2026, 11, 19, 9, 5).getTime(); // 09:05 local
@@ -124,4 +124,25 @@ test('stripForSpeech removes markdown but keeps the words', () => {
 
   assert.equal(stripForSpeech(null), '');
   assert.equal(stripForSpeech(undefined), '');
+});
+
+test('shouldAutoSend only fires when speech was heard, there is text, and we are idle', () => {
+  // happy path: heard words, box has text, not busy
+  assert.equal(shouldAutoSend({ heard: true, text: 'what is my next step', busy: false }), true);
+
+  // no speech this session (mic clicked by accident) -> never send
+  assert.equal(shouldAutoSend({ heard: false, text: 'old typed text', busy: false }), false);
+
+  // heard speech but the transcript came out empty/whitespace
+  assert.equal(shouldAutoSend({ heard: true, text: '   ', busy: false }), false);
+  assert.equal(shouldAutoSend({ heard: true, text: '', busy: false }), false);
+  assert.equal(shouldAutoSend({ heard: true, busy: false }), false);
+
+  // a reply is already streaming -> do not fire a second request
+  assert.equal(shouldAutoSend({ heard: true, text: 'send this', busy: true }), false);
+
+  // missing/odd input stays safe
+  assert.equal(shouldAutoSend(), false);
+  assert.equal(shouldAutoSend(null), false);
+  assert.equal(shouldAutoSend({ heard: true, text: 12345, busy: false }), true); // non-empty coerced
 });

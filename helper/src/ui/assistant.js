@@ -8,7 +8,7 @@ import {
   estimateTokens, contextTokens, tokenLevel, CONTEXT_BUDGET,
 } from '../ai.js';
 import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash, describeLocation, styleSuffix, nextStyle, styleInfo, contextChips, addPrompt, removePrompt } from '../prompt.js';
-import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat, stripForSpeech } from '../shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat, stripForSpeech, shouldAutoSend } from '../shortcuts.js';
 import { mdToHtml } from '../mdhtml.js';
 import { getFramework } from '../frameworks/index.js';
 
@@ -296,6 +296,7 @@ export function mountAssistant(ctx) {
   const SpeechRec = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
   let recording = false;
   let recognizer = null;
+  let heardSpeech = false; // did this dictation session capture any words?
   const micBtn = el('button', {
     class: 'ai-mic',
     type: 'button',
@@ -324,6 +325,7 @@ export function mountAssistant(ctx) {
         let text = '';
         for (const r of e.results) text += r[0].transcript;
         input.value = text;
+        heardSpeech = true;
         autoGrow();
       };
       recognizer.onerror = (e) => {
@@ -335,7 +337,16 @@ export function mountAssistant(ctx) {
           'error'
         );
       };
-      recognizer.onend = stopMicUI;
+      // Recognition ends when you stop talking (or hit the mic again) — that
+      // is the cue to fire the question off without touching Send.
+      recognizer.onend = () => {
+        stopMicUI();
+        if (shouldAutoSend({ heard: heardSpeech, text: input.value, busy })) {
+          toast('Sent your question 🎤');
+          void send();
+        }
+        heardSpeech = false;
+      };
       recognizer.start();
       recording = true;
       micBtn.classList.add('is-recording');
