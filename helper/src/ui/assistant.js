@@ -8,7 +8,7 @@ import {
   estimateTokens, contextTokens, tokenLevel, CONTEXT_BUDGET,
 } from '../ai.js';
 import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash, describeLocation, styleSuffix, nextStyle, styleInfo, contextChips, addPrompt, removePrompt } from '../prompt.js';
-import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat } from '../shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat, stripForSpeech } from '../shortcuts.js';
 import { mdToHtml } from '../mdhtml.js';
 import { getFramework } from '../frameworks/index.js';
 
@@ -168,6 +168,7 @@ export function mountAssistant(ctx) {
   let findQuery = ''; // active find-in-chat query ('' = off)
   let findIndex = -1; // which match is current
   let findMarks = []; // the highlighted <mark> nodes
+  let speakingMsg = null; // the reply currently being read aloud (if any)
   let models = null; // null = not checked yet
   let providerSetting = loadProvider(); // 'auto' | 'ollama' | 'groq' | 'webllm'
   let activeProvider = null; // what 'auto' resolved to for the current list
@@ -289,6 +290,117 @@ export function mountAssistant(ctx) {
       toast(`Answer style: ${s.label}.`);
     },
   });
+  // --- Voice input (🎤) ------------------------------------------------------
+  // Uses the Web Speech API where it exists (Chrome/Edge/Safari); elsewhere the
+  // button stays disabled with an explanatory tooltip.
+  const SpeechRec = globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
+  let recording = false;
+  let recognizer = null;
+  const micBtn = el('button', {
+    class: 'ai-mic',
+    type: 'button',
+    title: SpeechRec ? 'Dictate your question' : 'Voice input is not supported in this browser',
+    'aria-label': 'Dictate your question',
+    text: '🎤',
+    onClick: () => toggleMic(),
+  });
+  if (!SpeechRec) micBtn.disabled = true;
+
+  function toggleMic() {
+    if (!SpeechRec) {
+      toast('Voice input is not supported in this browser.', 'error');
+      return;
+    }
+    if (recording) {
+      recognizer?.stop();
+      return;
+    }
+    try {
+      recognizer = new SpeechRec();
+      recognizer.lang = globalThis.navigator?.language || 'en-US';
+      recognizer.interimResults = true;
+      recognizer.continuous = false;
+      recognizer.onresult = (e) => {
+        let text = '';
+        for (const r of e.results) text += r[0].transcript;
+        input.value = text;
+        autoGrow();
+      };
+      recognizer.onerror = (e) => {
+        stopMicUI();
+        toast(
+          e.error === 'not-allowed'
+            ? 'Microphone permission was denied — allow it in your browser to dictate.'
+            : `Voice input error: ${e.error}.`,
+          'error'
+        );
+      };
+      recognizer.onend = stopMicUI;
+      recognizer.start();
+      recording = true;
+      micBtn.classList.add('is-recording');
+      micBtn.title = 'Listening — click to stop';
+      toast('Listening… speak now.');
+    } catch (err) {
+      toast(`Could not start voice input: ${String(err?.message || err)}`, 'error');
+    }
+  }
+
+  function stopMicUI() {
+    recording = false;
+    micBtn.classList.remove('is-recording');
+    micBtn.title = 'Dictate your question';
+  }
+
+  // --- Read aloud (🔊) ------------------------------------------------------
+  // Uses the browser's speech synthesiser; replies are read in a clean,
+  // markdown-stripped voice (see stripForSpeech).
+
+  function canSpeak() {
+    return typeof globalThis.speechSynthesis?.speak === 'function';
+  }
+
+  function stopSpeak() {
+    if (!canSpeak()) return;
+    try {
+      globalThis.speechSynthesis.cancel();
+    } catch {
+      /* synthesiser already idle */
+    }
+    if (speakingMsg) speakingMsg.speaking = false;
+    speakingMsg = null;
+    document.querySelectorAll('.ai-speak.is-on').forEach((b) => {
+      b.classList.remove('is-on');
+      b.textContent = '🔊';
+      b.title = 'Read aloud';
+    });
+  }
+
+  function toggleSpeak(msg, btn) {
+    if (!canSpeak()) {
+      toast('Read-aloud is not supported in this browser.', 'error');
+      return;
+    }
+    const wasSame = speakingMsg === msg;
+    stopSpeak();
+    if (wasSame) return; // second press = stop
+
+    const text = stripForSpeech(msg.content);
+    if (!text) return;
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = globalThis.navigator?.language || 'en-US';
+    utter.onend = () => {
+      if (speakingMsg === msg) stopSpeak();
+    };
+    utter.onerror = () => stopSpeak();
+    speakingMsg = msg;
+    if (btn) {
+      btn.classList.add('is-on');
+      btn.textContent = '🔇';
+      btn.title = 'Stop reading';
+    }
+    globalThis.speechSynthesis.speak(utter);
+  }
   const exportBtn = el('button', {
     class: 'ai-export',
     type: 'button',
@@ -454,6 +566,7 @@ export function mountAssistant(ctx) {
       'form',
       { class: 'ai-composer', onSubmit: (e) => { e.preventDefault(); send(); } },
       input,
+      micBtn,
       styleBtn,
       deepBtn,
       sendBtn
@@ -1117,6 +1230,16 @@ export function mountAssistant(ctx) {
         })
       : null;
 
+    // 🔊 — read this reply aloud (markdown stripped for natural speech).
+    const speakBtn = el('button', {
+      class: 'ai-speak',
+      type: 'button',
+      text: '🔊',
+      title: 'Read aloud',
+      'aria-label': 'Read this reply aloud',
+      onClick: () => toggleSpeak(msg, speakBtn),
+    });
+
     // 👍 / 👍 — persisted with the reply; 👎 opens a "what was wrong?" note.
     const upBtn = el('button', {
       class: `ai-fb${msg.feedback === 1 ? ' is-on' : ''}`,
@@ -1135,7 +1258,7 @@ export function mountAssistant(ctx) {
       onClick: () => setFeedback(msg, -1),
     });
 
-    const foot = el('div', { class: `ai-msg-foot${msg.feedback === -1 ? ' is-open' : ''}` }, copyBtn, regenBtn, upBtn, downBtn, stats);
+    const foot = el('div', { class: `ai-msg-foot${msg.feedback === -1 ? ' is-open' : ''}` }, copyBtn, regenBtn, speakBtn, upBtn, downBtn, stats);
 
     if (msg.feedback === -1) {
       const noteInput = el('input', {
@@ -1773,6 +1896,7 @@ export function mountAssistant(ctx) {
   }
 
   clearBtn.addEventListener('click', () => {
+    stopSpeak(); // no orphaned narration over an empty chat
     history.length = 0;
     saveChat(history);
     renderHistory();
@@ -1787,6 +1911,7 @@ export function mountAssistant(ctx) {
   function togglePanel(force) {
     panelOpen = force ?? !panelOpen;
     panel.hidden = !panelOpen;
+    if (!panelOpen) stopSpeak(); // never narrate into a closed panel
     fab.setAttribute('aria-expanded', String(panelOpen));
     document.body.classList.toggle('ai-open', panelOpen);
     root.classList.toggle('ai-panel-open', panelOpen);

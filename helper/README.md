@@ -83,7 +83,7 @@ server.js                 static file server + Ollama AI proxy (/api/ai)
 src/
   store.js                persistence: localStorage + memory fallback
   markdown.js             session -> Markdown export
-  mdhtml.js               Markdown -> safe HTML for chat replies
+  mdhtml.js               Markdown + $…$ LaTeX equations -> safe HTML
   ai.js                   Ollama client: listModels(), streamChat()
   prompt.js               builds the AI system prompt from app state
   frameworks/

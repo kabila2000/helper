@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex, summarizeChat } from '../src/shortcuts.js';
+import { formatTime, SHORTCUTS, matchShortcut, countMatches, nextIndex, summarizeChat, stripForSpeech } from '../src/shortcuts.js';
 
 test('formatTime renders local HH:MM and blanks bad input', () => {
   const ts = new Date(2026, 11, 19, 9, 5).getTime(); // 09:05 local
@@ -93,4 +93,35 @@ test('summarizeChat reports volume, speed, tokens and feedback', () => {
   assert.equal(s.up, 1);
   assert.equal(s.down, 1);
   assert.equal(s.noted, 1);
+});
+
+test('stripForSpeech removes markdown but keeps the words', () => {
+  const md = [
+    '## Fix the bug',
+    '',
+    'Use **guard** and `?.` on [line 4](https://example.com).',
+    '',
+    '```js',
+    'if (!x) return;',
+    '```',
+    '',
+    '- first item',
+    '2. second item',
+  ].join('\n');
+
+  const spoken = stripForSpeech(md);
+  assert.ok(!spoken.includes('##'));
+  assert.ok(!spoken.includes('**'));
+  assert.ok(!spoken.includes('`'));
+  assert.ok(!spoken.includes(']('));
+  assert.ok(!spoken.includes('```'));
+  assert.ok(spoken.includes('Fix the bug'));
+  assert.ok(spoken.includes('guard'));
+  assert.ok(spoken.includes('if (!x) return;')); // code survives
+  assert.ok(spoken.includes('first item'));
+  assert.ok(spoken.includes('second item'));
+  assert.ok(!/\n/.test(spoken)); // single line for the synthesiser
+
+  assert.equal(stripForSpeech(null), '');
+  assert.equal(stripForSpeech(undefined), '');
 });

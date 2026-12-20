@@ -76,6 +76,26 @@ export function nextIndex(current, total, delta) {
   return (((current + delta) % total) + total) % total;
 }
 
+/**
+ * Strips markdown noise so a reply reads naturally aloud: fenced code blocks
+ * keep their code but lose the fences, emphasis markers and heading hashes go.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripForSpeech(text) {
+  return String(text ?? '')
+    .replace(/```[a-z]*\n?/gi, ' ') // fence markers
+    .replace(/`([^`]+)`/g, '$1') // inline code keeps the code
+    .replace(/^#{1,6}\s+/gm, '') // heading hashes
+    .replace(/\*\*([^*]+)\*\*/g, '$1') // bold
+    .replace(/\*([^*]+)\*/g, '$1') // italic
+    .replace(/^\s*[-*+]\s+/gm, '') // list bullets (keep the items)
+    .replace(/^\s*\d+\.\s+/gm, '') // numbered markers (keep the items)
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1') // links → label
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 // --- Usage stats ----------------------------------------------------------
 
 /**
