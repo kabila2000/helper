@@ -297,6 +297,7 @@ export function mountAssistant(ctx) {
   let recording = false;
   let recognizer = null;
   let heardSpeech = false; // did this dictation session capture any words?
+  let micWatchdog = null; // fires if listening yields no words (permission/hardware issues)
   const micBtn = el('button', {
     class: 'ai-mic',
     type: 'button',
@@ -326,6 +327,7 @@ export function mountAssistant(ctx) {
         for (const r of e.results) text += r[0].transcript;
         input.value = text;
         heardSpeech = true;
+        clearTimeout(micWatchdog); // words are flowing — the watchdog is done
         autoGrow();
       };
       recognizer.onerror = (e) => {
@@ -352,12 +354,24 @@ export function mountAssistant(ctx) {
       micBtn.classList.add('is-recording');
       micBtn.title = 'Listening — click to stop';
       toast('Listening… speak now.');
+      // Never listen forever in silence: if nothing arrives, say why.
+      clearTimeout(micWatchdog);
+      micWatchdog = setTimeout(() => {
+        if (recording && !heardSpeech) {
+          recognizer?.stop();
+          toast(
+            'No words heard — check that your microphone is allowed for this site, then try again.',
+            'error'
+          );
+        }
+      }, 8000);
     } catch (err) {
       toast(`Could not start voice input: ${String(err?.message || err)}`, 'error');
     }
   }
 
   function stopMicUI() {
+    clearTimeout(micWatchdog);
     recording = false;
     micBtn.classList.remove('is-recording');
     micBtn.title = 'Dictate your question';
