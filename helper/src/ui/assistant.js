@@ -9,11 +9,16 @@ import {
 } from '../ai.js';
 import { buildSystemPrompt, starterPrompts, followupPrompts, matchSlash, describeLocation, styleSuffix, nextStyle, styleInfo, contextChips, addPrompt, removePrompt } from '../prompt.js';
 import { formatTime, SHORTCUTS, matchShortcut, nextIndex, summarizeChat, stripForSpeech, shouldAutoSend } from '../shortcuts.js';
+import { migrateChats, activeChat, createChat, removeChat, insertChat, titleOf, splitOlder } from '../chats.js';
 import { mdToHtml } from '../mdhtml.js';
 import { getFramework } from '../frameworks/index.js';
 
 const MAX_HISTORY = 12;
-const CHAT_KEY = 'helper.ai.chat.v1';
+const CHATS_KEY = 'helper.ai.chats.v1'; // {v, activeId, chats:[{id,title,created,updated,messages}]}
+const CHAT_KEY = 'helper.ai.chat.v1'; // legacy single-chat blob — migration source only
+
+/** All conversations {v, activeId, chats}; set once by mountAssistant. */
+let chatState = null;
 const DEEP_KEY = 'helper.ai.deepThink';
 const STYLE_KEY = 'helper.ai.style';
 const PROMPTS_KEY = 'helper.ai.prompts.v1';
@@ -72,31 +77,45 @@ function savePrompts(list) {
   }
 }
 
-/** Saves the conversation so a reload does not lose it (capped, best-effort). */
-function saveChat(history) {
+/**
+ * Persists every chat. `list` is the active chat's message array (usually
+ * the live `history`) — it is written back, re-titled from its first
+ * question, and stamped before the whole state is stored.
+ */
+function saveChat(list) {
   try {
     // Keep everything that carries meaning across a reload (stats/followups
     // for the last reply are cheap to recompute, so those stay ephemeral).
-    const slim = history.slice(-MAX_HISTORY).map(({ role, content, ts, ctx, stats, feedback, feedbackNote }) => ({
+    const slim = list.slice(-MAX_HISTORY).map(({ role, content, ts, ctx, stats, feedback, feedbackNote }) => ({
       role, content, ts, ctx, stats, feedback, feedbackNote,
     }));
-    globalThis.localStorage?.setItem(CHAT_KEY, JSON.stringify(slim));
+    const chat = activeChat(chatState);
+    chat.messages = slim;
+    chat.title = titleOf(slim);
+    chat.updated = Date.now();
+    persistChats();
   } catch {
     /* storage full or blocked — the chat just will not survive a reload */
   }
 }
 
-function loadChat() {
+function persistChats() {
   try {
-    const raw = globalThis.localStorage?.getItem(CHAT_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((m) => (m?.role === 'user' || m?.role === 'assistant') && typeof m.content === 'string' && m.content)
-      .slice(-MAX_HISTORY);
+    globalThis.localStorage?.setItem(CHATS_KEY, JSON.stringify(chatState));
   } catch {
-    return [];
+    /* storage full or blocked — chats just will not survive a reload */
+  }
+}
+
+/** Loads the chat state, migrating the legacy single-chat blob if needed. */
+function loadChats() {
+  try {
+    const raw = globalThis.localStorage?.getItem(CHATS_KEY);
+    const legacyRaw = globalThis.localStorage?.getItem(CHAT_KEY);
+    const legacy = legacyRaw ? JSON.parse(legacyRaw) : [];
+    return migrateChats(raw ? JSON.parse(raw) : null, Array.isArray(legacy) ? legacy : []);
+  } catch {
+    return migrateChats(null, []);
   }
 }
 
@@ -144,17 +163,16 @@ function saveFullscreen(on) {
 export function mountAssistant(ctx) {
   const { store } = ctx;
 
-  const history = loadChat(); // {role, content} — restored so a reload keeps the chat
+  // All conversations live in chatState; `history` is the active chat's
+  // message array (re-pointed when you switch chats).
+  chatState = loadChats();
+  persistChats(); // write the (possibly just-migrated) state once, up front
+  let history = activeChat(chatState).messages;
+  let showOlder = false; // compact history: reveal the hidden older messages?
 
   // Saved chats are slimmed to role+content; rebuild the follow-up chips for
   // the newest reply so a restored conversation is as usable as a fresh one.
-  {
-    const last = [...history].reverse().find((m) => m.role === 'assistant');
-    if (last?.content) {
-      const { route, session } = currentContext(store);
-      last.followups = followupPrompts(route, session, last.content);
-    }
-  }
+  rebuildFollowups();
   let panelOpen = false;
   let busy = false;
   let controller = null; // aborts the in-flight stream when Stop is pressed
@@ -474,6 +492,14 @@ export function mountAssistant(ctx) {
     text: '📊',
     onClick: () => toggleStats(),
   });
+  const chatsBtn = el('button', {
+    class: 'ai-export',
+    type: 'button',
+    title: 'Your chats — switch, continue or start a new one',
+    'aria-label': 'Your chats',
+    text: '💬',
+    onClick: () => toggleChats(),
+  });
   const expandBtn = el('button', {
     class: 'ai-expand',
     type: 'button',
@@ -578,7 +604,7 @@ export function mountAssistant(ctx) {
       el('strong', { text: '✨ Helper AI' }),
       contextChip,
       tokenBadge,
-      el('div', { class: 'ai-head-actions' }, gearBtn, helpBtn, findBtn, libBtn, statsBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
+      el('div', { class: 'ai-head-actions' }, gearBtn, helpBtn, chatsBtn, findBtn, libBtn, statsBtn, modelSelect, inspectBtn, exportBtn, expandBtn, clearBtn,
         el('button', { class: 'ai-close', type: 'button', 'aria-label': 'Close assistant', text: '×', onClick: () => togglePanel(false) }))
     ),
     findBar,
@@ -637,6 +663,7 @@ export function mountAssistant(ctx) {
     helpNode.hidden = true;
     libraryNode.hidden = true;
     statsNode.hidden = true;
+    chatsNode.hidden = true;
   }
 
   function toggleInspect(force) {
@@ -854,6 +881,170 @@ export function mountAssistant(ctx) {
     toast(existed ? 'Already in your prompt library ⭐' : 'Saved to your prompt library ⭐');
     if (!libraryNode.hidden) renderLibrary();
   }
+
+  // --- Multiple chats (💬) ---------------------------------------------------
+  // Every conversation is kept separately; the active chat's messages are the
+  // live `history`. New chat / switch / delete-with-undo all live here.
+
+  const chatsBody = el('div', { class: 'ai-inspect-body' });
+  const chatsNode = el(
+    'div',
+    { class: 'ai-inspect ai-chats', hidden: true, role: 'dialog', 'aria-label': 'Your chats' },
+    el(
+      'div',
+      { class: 'ai-inspect-head' },
+      el('strong', { text: '💬 Chats' }),
+      el('button', {
+        class: 'ai-close',
+        type: 'button',
+        'aria-label': 'Close chats',
+        text: '×',
+        onClick: () => toggleChats(false),
+      })
+    ),
+    chatsBody
+  );
+  panel.append(chatsNode);
+
+  /** "3 msg · 14:05" (time today, date otherwise). */
+  function chatMeta(chat) {
+    const when = new Date(chat.updated);
+    const stamp =
+      new Date().toDateString() === when.toDateString()
+        ? when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+        : when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    return `${chat.messages.length} msg · ${stamp}`;
+  }
+
+  function renderChats() {
+    const rows = chatState.chats.map((chat, index) =>
+      el(
+        'div',
+        { class: `ai-chat-row${chat.id === chatState.activeId ? ' is-active' : ''}` },
+        el(
+          'button',
+          { class: 'ai-chat-pick', type: 'button', title: 'Open this chat', onClick: () => switchChat(chat.id) },
+          el('span', { class: 'ai-chat-title', text: chat.title }),
+          el('span', { class: 'ai-chat-meta', text: chatMeta(chat) })
+        ),
+        el('button', {
+          class: 'ai-lib-del',
+          type: 'button',
+          text: '🗑',
+          title: 'Delete this chat',
+          'aria-label': 'Delete this chat',
+          onClick: () => deleteChat(chat, index),
+        })
+      )
+    );
+    mount(
+      chatsBody,
+      el(
+        'div',
+        { class: 'ai-lib-actions' },
+        el('button', {
+          class: 'btn btn-primary btn-sm',
+          type: 'button',
+          text: '+ New chat',
+          onClick: () => startNewChat(),
+        })
+      ),
+      ...(rows.length ? rows : [el('p', { class: 'ai-lib-empty', text: 'No chats yet.' })])
+    );
+  }
+
+  /** Rebuilds follow-up chips for the newest reply of the live history. */
+  function rebuildFollowups() {
+    const last = [...history].reverse().find((m) => m.role === 'assistant');
+    if (!last?.content) return;
+    const { route, session } = currentContext(store);
+    last.followups = followupPrompts(route, session, last.content);
+  }
+
+  /** Points `history` at a chat and redraws the whole panel around it. */
+  function activateChat() {
+    history = activeChat(chatState).messages;
+    showOlder = false;
+    rebuildFollowups();
+    renderHistory();
+    renderStarters();
+    startersNode.hidden = history.length > 0;
+    hideStatus();
+  }
+
+  function switchChat(id) {
+    if (id === chatState.activeId) {
+      toggleChats(false);
+      return;
+    }
+    saveChat(history); // flush the chat we are leaving
+    chatState = { ...chatState, activeId: id };
+    persistChats();
+    activateChat();
+    toggleChats(false);
+    input.focus();
+  }
+
+  function startNewChat() {
+    saveChat(history);
+    // Storage stays bounded: creating beyond 20 chats retires the least
+    // recently used one (never the chat you are leaving).
+    if (chatState.chats.length >= 20) {
+      const victim = chatState.chats
+        .filter((c) => c.id !== chatState.activeId)
+        .sort((a, b) => a.updated - b.updated)[0];
+      if (victim) chatState = removeChat(chatState, victim.id);
+    }
+    const chat = createChat([]);
+    chatState = { ...chatState, chats: [chat, ...chatState.chats], activeId: chat.id };
+    persistChats();
+    activateChat();
+    toggleChats(false);
+    input.focus();
+  }
+
+  function deleteChat(chat, index) {
+    const after = removeChat(chatState, chat.id);
+    if (after === chatState) {
+      toast('Keep at least one chat.', 'error');
+      return;
+    }
+    const wasActive = chatState.activeId === chat.id;
+    chatState = after;
+    if (wasActive) history = activeChat(chatState).messages;
+    persistChats();
+    renderChats();
+    renderHistory();
+    renderStarters();
+    startersNode.hidden = history.length > 0;
+    toast(`Deleted “${chat.title}”.`, 'ok', {
+      label: 'Undo',
+      onClick: () => {
+        chatState = insertChat(chatState, chat, index);
+        persistChats(); // the restore must survive a reload too
+        activateChat();
+        renderChats();
+        toast('Chat restored.');
+      },
+    });
+  }
+
+  function toggleChats(force) {
+    const show = force ?? chatsNode.hidden;
+    closeOverlays(); // one overlay at a time
+    if (show) {
+      chatsNode.hidden = false;
+      renderChats();
+      chatsNode.querySelector('.ai-close')?.focus();
+    }
+  }
+
+  chatsNode.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleChats(false);
+  });
 
   // --- Usage stats (📊) ------------------------------------------------------
   // A quick pulse-check of the conversation: volume, speed, tokens, feedback.
@@ -1401,7 +1592,25 @@ export function mountAssistant(ctx) {
         })
       );
     }
-    for (const m of history) messagesNode.append(messageNode(m));
+    // Compact history: everything but the last few messages hides behind a
+    // divider so long chats stay scannable (expand/collapse is one click).
+    const { older, recent } = splitOlder(history);
+    if (older.length) {
+      messagesNode.append(
+        el('button', {
+          class: 'ai-older',
+          type: 'button',
+          text: showOlder
+            ? '▴ Hide earlier messages'
+            : `▸ Show ${older.length} earlier message${older.length === 1 ? '' : 's'}`,
+          onClick: () => {
+            showOlder = !showOlder;
+            renderHistory();
+          },
+        })
+      );
+    }
+    for (const m of (showOlder ? history : recent)) messagesNode.append(messageNode(m));
     if (streamingMsg) messagesNode.append(messageNode(streamingMsg, true));
 
     // Follow the stream only when the reader was already at (near) the bottom.
